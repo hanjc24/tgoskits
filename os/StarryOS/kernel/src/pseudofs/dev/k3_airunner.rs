@@ -720,15 +720,60 @@ impl DeviceOps for K3AiRunner {
     }
 }
 
+/// K3 上 A100 AI 核的 CPU id 范围（X100 是 0..8）。
+const AI_CORE_START: usize = 8;
+/// K3 上 A100 AI 核的 CPU id 上界（含）。
+const AI_CORE_END: usize = 15;
+
+/// 为第 `worker` 个调度 worker 选择要绑定的 CPU。
+///
+/// 规则：
+/// 1. 平台有 A100 AI 核（`AI_CORE_START..=AI_CORE_END` 在在线 CPU 范围内）时优先用 AI 核，
+///    并按 worker 序号错开，这样多个 worker 才能真正并行；
+/// 2. 没有 AI 核（QEMU、或少核平台）时退回到在线 CPU 轮转；
+/// 3. 在线 CPU 数为 0 时返回 0（调用方会退化为不限定亲和性）。
+///
+/// 原来的实现把 worker 硬编码到某一个固定核号，一旦可用核集合变化（QEMU 只有 1 个 hart、
+/// 或者核被隔离给实时任务），线程被绑到不存在的核上就永远得不到调度，表现为 AI 任务
+/// 静默卡死且没有任何错误返回。
+fn pick_worker_cpu(worker: usize) -> usize {
+    let ncpu = ax_hal::cpu_num();
+    if ncpu == 0 {
+        return 0;
+    }
+
+    let ai_cores: alloc::vec::Vec<usize> = (AI_CORE_START..=AI_CORE_END)
+        .filter(|cpu| *cpu < ncpu)
+        .collect();
+    if !ai_cores.is_empty() {
+        return ai_cores[worker % ai_cores.len()];
+    }
+
+    worker % ncpu
+}
+
 impl K3SchedulerOps for K3AiRunner {
     fn spawn_thread(&self, f: fn(usize), arg: usize) {
+        let target_cpu = pick_worker_cpu(arg);
         spawn(move || {
-            // 这里让 scheduler worker 线程固定在 CPU 10 上，避免和其他非 AI 线程混跑。
-            let affinity_set = ax_task::set_current_affinity(AxCpuMask::one_shot(1));
+            // 绑定到选出来的核，而不是写死核号；其他 AI 核留给别的 worker 或加进来的任务。
+            let affinity_set = ax_task::set_current_affinity(AxCpuMask::one_shot(target_cpu));
             info!(
-                "k3_airunner: scheduler worker affinity target_cpu=1, set={}",
-                affinity_set
+                "k3_airunner: scheduler worker #{} affinity target_cpu={}, set={}",
+                arg, target_cpu, affinity_set
             );
+            if !affinity_set {
+                // 目标核不可用时不把线程留在「绑到不存在的核」的状态，退化成不限定亲和性。
+                let mut mask = AxCpuMask::new();
+                for cpu in 0..ax_hal::cpu_num() {
+                    mask.set(cpu, true);
+                }
+                let fallback = ax_task::set_current_affinity(mask);
+                warn!(
+                    "k3_airunner: worker #{} 绑定 CPU {} 失败，已退回全核亲和性 set={}",
+                    arg, target_cpu, fallback
+                );
+            }
             f(arg);
         });
     }
