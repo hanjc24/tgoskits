@@ -724,9 +724,9 @@ impl K3SchedulerOps for K3AiRunner {
     fn spawn_thread(&self, f: fn(usize), arg: usize) {
         spawn(move || {
             // 这里让 scheduler worker 线程固定在 CPU 10 上，避免和其他非 AI 线程混跑。
-            let affinity_set = ax_task::set_current_affinity(AxCpuMask::one_shot(10));
+            let affinity_set = ax_task::set_current_affinity(AxCpuMask::one_shot(1));
             info!(
-                "k3_airunner: scheduler worker affinity target_cpu=10, set={}",
+                "k3_airunner: scheduler worker affinity target_cpu=1, set={}",
                 affinity_set
             );
             f(arg);

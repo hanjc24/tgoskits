@@ -51,9 +51,18 @@ fn cache_op_range(addr: NonNull<u8>, size: usize, op: unsafe fn(usize)) {
     let end = (addr.as_ptr() as usize).saturating_add(size);
     let mut cur = start;
 
-    while cur < end {
-        unsafe { op(cur) };
-        cur = cur.saturating_add(CBO_BLOCK_SIZE);
+    // `k3_emu_no_zicbom`: QEMU < 8.0 不支持 Zicbom，cbo.* 会触发 IllegalInstruction。
+    // 仅供 QEMU 功能验证；真板必须走真正的 cbo 指令。
+    #[cfg(k3_emu_no_zicbom)]
+    {
+        let _ = (op, cur, end);
+    }
+    #[cfg(not(k3_emu_no_zicbom))]
+    {
+        while cur < end {
+            unsafe { op(cur) };
+            cur = cur.saturating_add(CBO_BLOCK_SIZE);
+        }
     }
 
     unsafe {
