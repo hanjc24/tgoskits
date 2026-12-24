@@ -1,5 +1,8 @@
 use alloc::{boxed::Box, collections::btree_map::BTreeMap, sync::Arc};
-use core::any::Any;
+use core::{
+    any::Any,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use ax_memory_addr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange, align_up_4k};
 use ax_runtime::hal::{
@@ -117,6 +120,25 @@ static SCHEDULER_WAIT: WaitQueue = WaitQueue::new();
 
 /// 等待 DirectInline 节点的用户执行线程（`TAKE_READY` 阻塞处）的等待队列。
 static DIRECT_WAIT: WaitQueue = WaitQueue::new();
+
+/// 回收线程（超时 / 进程退出）是否已经启动。
+static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// 启动 DirectInline 图的周期回收线程（只启动一次）。
+///
+/// 每 50ms 检查一次：图所属进程是否还在、DirectInline 节点是否超时未回报。
+fn ensure_reaper_started() {
+    if REAPER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    spawn(|| {
+        loop {
+            ax_task::sleep(core::time::Duration::from_millis(50));
+            let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
+            k3_aiScheduler::scheduler::reap(now, &|pid| crate::task::get_process(pid).is_ok());
+        }
+    });
+}
 
 pub struct K3AiRunner;
 
@@ -390,6 +412,7 @@ impl DeviceOps for K3AiRunner {
 
             K3_AI_IOC_SUBMIT_GRAPH => {
                 info!("k3_airunner: SUBMIT_GRAPH ioctl reached, arg={arg:#x}");
+                ensure_reaper_started();
 
                 let curr = current();
                 let pid = curr.as_thread().proc_data.proc.pid();
@@ -853,6 +876,10 @@ impl K3SchedulerOps for K3AiRunner {
     fn notify_workers(&self) {
         SCHEDULER_WAIT.notify_all(true);
         DIRECT_WAIT.notify_all(true);
+    }
+
+    fn now_ns(&self) -> u64 {
+        ax_runtime::hal::time::monotonic_time_nanos() as u64
     }
 
     unsafe fn copy_from_user(&self, user_va: u64, buf: &mut [u8]) -> Result<(), ()> {
