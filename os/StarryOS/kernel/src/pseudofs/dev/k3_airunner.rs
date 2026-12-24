@@ -10,7 +10,10 @@ use ax_sync::spin::SpinNoIrq;
 use ax_task::{AxCpuMask, WaitQueue, current, spawn};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use k3_aiScheduler::{K3SchedulerOps, scheduler::run_graph};
-use k3_aiUabi::{AI_ABI_VERSION, AiGraphSubmitEntry, GraphSubmitKind};
+use k3_aiUabi::{
+    AI_ABI_VERSION, AiExecPath, AiGraphSubmitEntry, GraphSubmitKind, K3_AI_IOC_COMPLETE_NODE,
+    K3_AI_IOC_TAKE_READY, K3AiCompleteNodeParam, K3AiTakeReadyParam,
+};
 use ov_channels::{ChannelId, SharedMemory};
 
 use crate::{
@@ -111,6 +114,9 @@ static USER_KERNEL_MAPPING_TABLE: SpinNoIrq<Option<BTreeMap<usize, RegisteredUse
 /// 调度器在入队新节点后会 `notify_workers()` 唤醒；另外实现里带 1ms 超时兜底，
 /// 即使极端时序下通知丢失，worker 也会在 1ms 内醒来重新检查队列。
 static SCHEDULER_WAIT: WaitQueue = WaitQueue::new();
+
+/// 等待 DirectInline 节点的用户执行线程（`TAKE_READY` 阻塞处）的等待队列。
+static DIRECT_WAIT: WaitQueue = WaitQueue::new();
 
 pub struct K3AiRunner;
 
@@ -338,6 +344,50 @@ impl DeviceOps for K3AiRunner {
                 );
                 Ok(0)
             }
+            K3_AI_IOC_TAKE_READY => {
+                let curr = current();
+                let pid = curr.as_thread().proc_data.proc.pid();
+                let param = UserPtr::<K3AiTakeReadyParam>::from(arg).get_as_mut()?;
+                let timeout_us = param.timeout_us as u64;
+                let deadline = ax_runtime::hal::time::monotonic_time_nanos() as u64
+                    + timeout_us.saturating_mul(1_000);
+
+                loop {
+                    if let Some((user_token, node_id)) =
+                        k3_aiScheduler::scheduler::take_direct_ready(pid)
+                    {
+                        param.user_token = user_token;
+                        param.node_id = node_id;
+                        return Ok(0);
+                    }
+
+                    let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
+                    if now >= deadline {
+                        return Err(VfsError::WouldBlock);
+                    }
+
+                    let remain = core::time::Duration::from_nanos(deadline - now);
+                    let wait = remain.min(core::time::Duration::from_millis(1));
+                    let _ = DIRECT_WAIT.wait_timeout_until(wait, || {
+                        k3_aiScheduler::scheduler::has_direct_ready(pid)
+                    });
+                }
+            }
+
+            K3_AI_IOC_COMPLETE_NODE => {
+                let curr = current();
+                let pid = curr.as_thread().proc_data.proc.pid();
+                let param = UserPtr::<K3AiCompleteNodeParam>::from(arg).get_as_mut()?;
+                k3_aiScheduler::scheduler::complete_direct_node(
+                    pid,
+                    param.user_token,
+                    param.node_id,
+                    param.status == 0,
+                )
+                .map_err(|_| VfsError::InvalidInput)?;
+                Ok(0)
+            }
+
             K3_AI_IOC_SUBMIT_GRAPH => {
                 info!("k3_airunner: SUBMIT_GRAPH ioctl reached, arg={arg:#x}");
 
@@ -544,13 +594,21 @@ impl DeviceOps for K3AiRunner {
                     let parsed_graph =
                         k3_aiUabi::AiGraphParser::parse(&blob_slice).expect("parse fail");
                     use k3_aiScheduler::kd_kring::resolve_parsed_graph;
-                    let task_link = resolve_parsed_graph(0, &parsed_graph).expect("parse fail");
+                    let task_link = resolve_parsed_graph(pid, &parsed_graph).expect("parse fail");
 
                     // 我们在这里必须将用户的tensor映射为内核虚拟地址
 
                     use k3_aiUabi::AiTensorDesc;
                     // 遍历 AiGraphNode
                     for node in task_link.iter() {
+                        if node.desc.exec_path == AiExecPath::DIRECT_INLINE {
+                            info!(
+                                "  node_id={} is DIRECT_INLINE, 内核不做 tensor \
+                                 映射（用户态执行，用用户 VA）",
+                                node.node_id
+                            );
+                            continue;
+                        }
                         info!("I received the node:");
                         info!("  node_id: {}", node.node_id);
                         info!("  op: {:?}", node.desc.op);
@@ -794,6 +852,7 @@ impl K3SchedulerOps for K3AiRunner {
 
     fn notify_workers(&self) {
         SCHEDULER_WAIT.notify_all(true);
+        DIRECT_WAIT.notify_all(true);
     }
 
     unsafe fn copy_from_user(&self, user_va: u64, buf: &mut [u8]) -> Result<(), ()> {
