@@ -1,7 +1,7 @@
 use alloc::{boxed::Box, collections::btree_map::BTreeMap, sync::Arc};
 use core::{
     any::Any,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use ax_memory_addr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange, align_up_4k};
@@ -14,8 +14,10 @@ use ax_task::{AxCpuMask, WaitQueue, current, spawn};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use k3_aiScheduler::{K3SchedulerOps, scheduler::run_graph};
 use k3_aiUabi::{
-    AI_ABI_VERSION, AiExecPath, AiGraphSubmitEntry, GraphSubmitKind, K3_AI_IOC_COMPLETE_NODE,
-    K3_AI_IOC_TAKE_READY, K3AiCompleteNodeParam, K3AiTakeReadyParam,
+    AI_ABI_VERSION, AiExecPath, AiGraphSubmitEntry, GraphSubmitKind, K3_AI_COMPLETE_BATCH_MAX,
+    K3_AI_IOC_COMPLETE_NODE, K3_AI_IOC_COMPLETE_NODE_BATCH, K3_AI_IOC_TAKE_READY,
+    K3_AI_IOC_WAKE_EXECUTORS, K3_AI_TAKE_READY_WAIT_FOREVER, K3AiCompleteNodeBatchParam,
+    K3AiCompleteNodeParam, K3AiTakeReadyParam,
 };
 use ov_channels::{ChannelId, SharedMemory};
 
@@ -123,6 +125,9 @@ static DIRECT_WAIT: WaitQueue = WaitQueue::new();
 
 /// 回收线程（超时 / 进程退出）是否已经启动。
 static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// 执行线程唤醒代次：`WAKE_EXECUTORS` 递增它，让等待在 TAKE_READY 里的线程返回。
+static EXECUTORS_WAKE_GEN: AtomicU32 = AtomicU32::new(0);
 
 /// 启动 DirectInline 图的周期回收线程（只启动一次）。
 ///
@@ -370,9 +375,12 @@ impl DeviceOps for K3AiRunner {
                 let curr = current();
                 let pid = curr.as_thread().proc_data.proc.pid();
                 let param = UserPtr::<K3AiTakeReadyParam>::from(arg).get_as_mut()?;
+                let wait_forever = param.timeout_us == K3_AI_TAKE_READY_WAIT_FOREVER;
                 let timeout_us = param.timeout_us as u64;
                 let deadline = ax_runtime::hal::time::monotonic_time_nanos() as u64
                     + timeout_us.saturating_mul(1_000);
+                // 进入时记下唤醒代次；WAKE_EXECUTORS 会递增它，用来打断阻塞等待。
+                let epoch = EXECUTORS_WAKE_GEN.load(Ordering::Acquire);
 
                 loop {
                     if let Some((user_token, node_id)) =
@@ -383,16 +391,28 @@ impl DeviceOps for K3AiRunner {
                         return Ok(0);
                     }
 
-                    let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
-                    if now >= deadline {
+                    if EXECUTORS_WAKE_GEN.load(Ordering::Acquire) != epoch {
+                        // 被 WAKE_EXECUTORS 唤醒，但没有新节点：返回 WouldBlock 让对方重查。
                         return Err(VfsError::WouldBlock);
                     }
 
-                    let remain = core::time::Duration::from_nanos(deadline - now);
-                    let wait = remain.min(core::time::Duration::from_millis(1));
-                    let _ = DIRECT_WAIT.wait_timeout_until(wait, || {
-                        k3_aiScheduler::scheduler::has_direct_ready(pid)
-                    });
+                    if wait_forever {
+                        // 一直阻塞，直到有节点或被唤醒；条件在 wait_queue 里检查，不会丢唤醒。
+                        DIRECT_WAIT.wait_until(|| {
+                            k3_aiScheduler::scheduler::has_direct_ready(pid)
+                                || EXECUTORS_WAKE_GEN.load(Ordering::Acquire) != epoch
+                        });
+                    } else {
+                        let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
+                        if now >= deadline {
+                            return Err(VfsError::WouldBlock);
+                        }
+                        let remain = core::time::Duration::from_nanos(deadline - now);
+                        let _ = DIRECT_WAIT.wait_timeout_until(remain, || {
+                            k3_aiScheduler::scheduler::has_direct_ready(pid)
+                                || EXECUTORS_WAKE_GEN.load(Ordering::Acquire) != epoch
+                        });
+                    }
                 }
             }
 
@@ -407,6 +427,29 @@ impl DeviceOps for K3AiRunner {
                     param.status == 0,
                 )
                 .map_err(|_| VfsError::InvalidInput)?;
+                Ok(0)
+            }
+
+            K3_AI_IOC_COMPLETE_NODE_BATCH => {
+                let curr = current();
+                let pid = curr.as_thread().proc_data.proc.pid();
+                let param = UserPtr::<K3AiCompleteNodeBatchParam>::from(arg).get_as_mut()?;
+                let count = (param.count as usize).min(K3_AI_COMPLETE_BATCH_MAX);
+                for i in 0..count {
+                    let item = param.items[i];
+                    let _ = k3_aiScheduler::scheduler::complete_direct_node(
+                        pid,
+                        item.user_token,
+                        item.node_id,
+                        item.status == 0,
+                    );
+                }
+                Ok(0)
+            }
+
+            K3_AI_IOC_WAKE_EXECUTORS => {
+                EXECUTORS_WAKE_GEN.fetch_add(1, Ordering::AcqRel);
+                DIRECT_WAIT.notify_all(true);
                 Ok(0)
             }
 
