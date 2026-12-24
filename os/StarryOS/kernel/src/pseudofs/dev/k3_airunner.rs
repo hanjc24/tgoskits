@@ -446,11 +446,16 @@ impl DeviceOps for K3AiRunner {
                     }
 
                     if wait_forever {
-                        DIRECT_WAIT.wait_until(|| {
-                            k3_aiScheduler::scheduler::has_direct_ready(pid)
-                                || state.stopped.load(Ordering::Acquire)
-                                || state.wake_gen.load(Ordering::Acquire) != epoch
-                        });
+                        // 有界等待兜底：正常由 notify 立即唤醒；内核唤醒偶尔丢失/延迟时
+                        // 最多 5ms 重新检查一次，避免永久睡死。
+                        let _ = DIRECT_WAIT.wait_timeout_until(
+                            core::time::Duration::from_millis(5),
+                            || {
+                                k3_aiScheduler::scheduler::has_direct_ready(pid)
+                                    || state.stopped.load(Ordering::Acquire)
+                                    || state.wake_gen.load(Ordering::Acquire) != epoch
+                            },
+                        );
                     } else {
                         let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
                         if now >= deadline {
@@ -543,11 +548,15 @@ impl DeviceOps for K3AiRunner {
                         }
 
                         if wait_forever {
-                            DIRECT_WAIT.wait_until(|| {
-                                k3_aiScheduler::scheduler::has_direct_ready(pid)
-                                    || state.stopped.load(Ordering::Acquire)
-                                    || state.wake_gen.load(Ordering::Acquire) != epoch
-                            });
+                            // 有界等待兜底（见 TAKE_READY 处说明）。
+                            let _ = DIRECT_WAIT.wait_timeout_until(
+                                core::time::Duration::from_millis(5),
+                                || {
+                                    k3_aiScheduler::scheduler::has_direct_ready(pid)
+                                        || state.stopped.load(Ordering::Acquire)
+                                        || state.wake_gen.load(Ordering::Acquire) != epoch
+                                },
+                            );
                         } else {
                             let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
                             if now >= deadline {
@@ -566,7 +575,6 @@ impl DeviceOps for K3AiRunner {
                 if counted {
                     state.waiters.fetch_sub(1, Ordering::AcqRel);
                 }
-
                 param.taken_count = taken.len() as u32;
                 for (i, (user_token, node_id)) in taken.iter().enumerate() {
                     param.taken[i] = K3AiNodeRef {
