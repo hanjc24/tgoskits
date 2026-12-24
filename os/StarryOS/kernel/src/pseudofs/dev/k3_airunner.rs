@@ -1,7 +1,7 @@
-use alloc::{boxed::Box, collections::btree_map::BTreeMap, sync::Arc};
+use alloc::{boxed::Box, collections::btree_map::BTreeMap, sync::Arc, vec::Vec};
 use core::{
     any::Any,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
 
 use ax_memory_addr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange, align_up_4k};
@@ -15,9 +15,11 @@ use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use k3_aiScheduler::{K3SchedulerOps, scheduler::run_graph};
 use k3_aiUabi::{
     AI_ABI_VERSION, AiExecPath, AiGraphSubmitEntry, GraphSubmitKind, K3_AI_COMPLETE_BATCH_MAX,
-    K3_AI_IOC_COMPLETE_NODE, K3_AI_IOC_COMPLETE_NODE_BATCH, K3_AI_IOC_TAKE_READY,
-    K3_AI_IOC_WAKE_EXECUTORS, K3_AI_TAKE_READY_WAIT_FOREVER, K3AiCompleteNodeBatchParam,
-    K3AiCompleteNodeParam, K3AiTakeReadyParam,
+    K3_AI_IOC_COMPLETE_NODE, K3_AI_IOC_COMPLETE_NODE_BATCH, K3_AI_IOC_NODE_STEP,
+    K3_AI_IOC_START_EXECUTORS, K3_AI_IOC_STOP_EXECUTORS, K3_AI_IOC_TAKE_READY,
+    K3_AI_IOC_WAKE_EXECUTORS, K3_AI_MAX_TAKE, K3_AI_TAKE_READY_WAIT_FOREVER,
+    K3AiCompleteNodeBatchParam, K3AiCompleteNodeParam, K3AiNodeRef, K3AiNodeStepParam,
+    K3AiTakeReadyParam,
 };
 use ov_channels::{ChannelId, SharedMemory};
 
@@ -126,8 +128,37 @@ static DIRECT_WAIT: WaitQueue = WaitQueue::new();
 /// 回收线程（超时 / 进程退出）是否已经启动。
 static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// 执行线程唤醒代次：`WAKE_EXECUTORS` 递增它，让等待在 TAKE_READY 里的线程返回。
-static EXECUTORS_WAKE_GEN: AtomicU32 = AtomicU32::new(0);
+/// 每个进程的 DirectInline 执行线程状态。
+struct PidExecState {
+    /// `STOP_EXECUTORS` 置位后，取节点调用立即返回；`START_EXECUTORS` 清除。
+    stopped: AtomicBool,
+    /// 当前阻塞等待该进程节点的线程数（公平分享 / 自适应批量用）。
+    waiters: AtomicUsize,
+    /// 一次性唤醒代次：`WAKE_EXECUTORS` 递增它，让等待中的线程返回。
+    wake_gen: AtomicU32,
+}
+
+impl PidExecState {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            waiters: AtomicUsize::new(0),
+            wake_gen: AtomicU32::new(0),
+        }
+    }
+}
+
+/// 按 pid 查/建执行线程状态。
+static EXEC_STATES: SpinNoIrq<BTreeMap<u32, Arc<PidExecState>>> = SpinNoIrq::new(BTreeMap::new());
+
+/// 取（必要时创建）某个进程的执行线程状态。
+fn exec_state(pid: u32) -> Arc<PidExecState> {
+    EXEC_STATES
+        .lock()
+        .entry(pid)
+        .or_insert_with(|| Arc::new(PidExecState::new()))
+        .clone()
+}
 
 /// 启动 DirectInline 图的周期回收线程（只启动一次）。
 ///
@@ -141,6 +172,10 @@ fn ensure_reaper_started() {
             ax_task::sleep(core::time::Duration::from_millis(50));
             let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
             k3_aiScheduler::scheduler::reap(now, &|pid| crate::task::get_process(pid).is_ok());
+            // 清理已退出进程的执行线程状态。
+            EXEC_STATES
+                .lock()
+                .retain(|pid, _| crate::task::get_process(*pid).is_ok());
         }
     });
 }
@@ -379,41 +414,169 @@ impl DeviceOps for K3AiRunner {
                 let timeout_us = param.timeout_us as u64;
                 let deadline = ax_runtime::hal::time::monotonic_time_nanos() as u64
                     + timeout_us.saturating_mul(1_000);
-                // 进入时记下唤醒代次；WAKE_EXECUTORS 会递增它，用来打断阻塞等待。
-                let epoch = EXECUTORS_WAKE_GEN.load(Ordering::Acquire);
+                let state = exec_state(pid);
+                let epoch = state.wake_gen.load(Ordering::Acquire);
+                let mut counted = false;
 
-                loop {
+                let result: VfsResult<usize> = loop {
                     if let Some((user_token, node_id)) =
                         k3_aiScheduler::scheduler::take_direct_ready(pid)
                     {
                         param.user_token = user_token;
                         param.node_id = node_id;
-                        return Ok(0);
+                        break Ok(0);
                     }
 
-                    if EXECUTORS_WAKE_GEN.load(Ordering::Acquire) != epoch {
-                        // 被 WAKE_EXECUTORS 唤醒，但没有新节点：返回 WouldBlock 让对方重查。
-                        return Err(VfsError::WouldBlock);
+                    if state.stopped.load(Ordering::Acquire)
+                        || state.wake_gen.load(Ordering::Acquire) != epoch
+                    {
+                        break Err(VfsError::WouldBlock);
+                    }
+
+                    if !wait_forever {
+                        let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
+                        if now >= deadline {
+                            break Err(VfsError::WouldBlock);
+                        }
+                    }
+
+                    if !counted {
+                        state.waiters.fetch_add(1, Ordering::AcqRel);
+                        counted = true;
                     }
 
                     if wait_forever {
-                        // 一直阻塞，直到有节点或被唤醒；条件在 wait_queue 里检查，不会丢唤醒。
                         DIRECT_WAIT.wait_until(|| {
                             k3_aiScheduler::scheduler::has_direct_ready(pid)
-                                || EXECUTORS_WAKE_GEN.load(Ordering::Acquire) != epoch
+                                || state.stopped.load(Ordering::Acquire)
+                                || state.wake_gen.load(Ordering::Acquire) != epoch
                         });
                     } else {
                         let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
                         if now >= deadline {
-                            return Err(VfsError::WouldBlock);
+                            break Err(VfsError::WouldBlock);
                         }
                         let remain = core::time::Duration::from_nanos(deadline - now);
                         let _ = DIRECT_WAIT.wait_timeout_until(remain, || {
                             k3_aiScheduler::scheduler::has_direct_ready(pid)
-                                || EXECUTORS_WAKE_GEN.load(Ordering::Acquire) != epoch
+                                || state.stopped.load(Ordering::Acquire)
+                                || state.wake_gen.load(Ordering::Acquire) != epoch
                         });
                     }
+                };
+
+                if counted {
+                    state.waiters.fetch_sub(1, Ordering::AcqRel);
                 }
+                result
+            }
+
+            K3_AI_IOC_NODE_STEP => {
+                let curr = current();
+                let pid = curr.as_thread().proc_data.proc.pid();
+                let param = UserPtr::<K3AiNodeStepParam>::from(arg).get_as_mut()?;
+
+                // 先处理上一批完成：即使进程正在停止，也要把已完成的结果回报掉。
+                let complete_count = (param.complete_count as usize).min(K3_AI_COMPLETE_BATCH_MAX);
+                for i in 0..complete_count {
+                    let item = param.completes[i];
+                    let _ = k3_aiScheduler::scheduler::complete_direct_node(
+                        pid,
+                        item.user_token,
+                        item.node_id,
+                        item.status == 0,
+                    );
+                }
+
+                let max_take = (param.max_take as usize).min(K3_AI_MAX_TAKE);
+                let wait_forever = param.timeout_us == K3_AI_TAKE_READY_WAIT_FOREVER;
+                let timeout_us = param.timeout_us as u64;
+                let deadline = ax_runtime::hal::time::monotonic_time_nanos() as u64
+                    + timeout_us.saturating_mul(1_000);
+                let state = exec_state(pid);
+                let epoch = state.wake_gen.load(Ordering::Acquire);
+                let mut counted = false;
+                let mut taken: Vec<(u32, u32)> = Vec::new();
+
+                if max_take > 0 {
+                    loop {
+                        if !state.stopped.load(Ordering::Acquire) {
+                            let ready = k3_aiScheduler::scheduler::direct_ready_count(pid);
+                            if ready > 0 {
+                                // 等待者越多，单个线程一次拿得越少，把就绪节点留给其他线程。
+                                let waiters = state.waiters.load(Ordering::Acquire);
+                                let denom = if counted { waiters } else { waiters + 1 };
+                                let share = if denom > 1 {
+                                    core::cmp::max(1, ready / denom)
+                                } else {
+                                    ready
+                                };
+                                let want = core::cmp::min(max_take, share);
+                                if want > 0 {
+                                    taken = k3_aiScheduler::scheduler::take_direct_ready_batch(
+                                        pid, want,
+                                    );
+                                    if !taken.is_empty() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if state.stopped.load(Ordering::Acquire)
+                            || state.wake_gen.load(Ordering::Acquire) != epoch
+                            || param.timeout_us == 0
+                        {
+                            break;
+                        }
+
+                        if !wait_forever {
+                            let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
+                            if now >= deadline {
+                                break;
+                            }
+                        }
+
+                        if !counted {
+                            state.waiters.fetch_add(1, Ordering::AcqRel);
+                            counted = true;
+                        }
+
+                        if wait_forever {
+                            DIRECT_WAIT.wait_until(|| {
+                                k3_aiScheduler::scheduler::has_direct_ready(pid)
+                                    || state.stopped.load(Ordering::Acquire)
+                                    || state.wake_gen.load(Ordering::Acquire) != epoch
+                            });
+                        } else {
+                            let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
+                            if now >= deadline {
+                                break;
+                            }
+                            let remain = core::time::Duration::from_nanos(deadline - now);
+                            let _ = DIRECT_WAIT.wait_timeout_until(remain, || {
+                                k3_aiScheduler::scheduler::has_direct_ready(pid)
+                                    || state.stopped.load(Ordering::Acquire)
+                                    || state.wake_gen.load(Ordering::Acquire) != epoch
+                            });
+                        }
+                    }
+                }
+
+                if counted {
+                    state.waiters.fetch_sub(1, Ordering::AcqRel);
+                }
+
+                param.taken_count = taken.len() as u32;
+                for (i, (user_token, node_id)) in taken.iter().enumerate() {
+                    param.taken[i] = K3AiNodeRef {
+                        user_token: *user_token,
+                        node_id: *node_id,
+                    };
+                }
+                param.ready_hint = k3_aiScheduler::scheduler::direct_ready_count(pid) as u32;
+                param.waiters_hint = state.waiters.load(Ordering::Acquire) as u32;
+                Ok(0)
             }
 
             K3_AI_IOC_COMPLETE_NODE => {
@@ -448,8 +611,25 @@ impl DeviceOps for K3AiRunner {
             }
 
             K3_AI_IOC_WAKE_EXECUTORS => {
-                EXECUTORS_WAKE_GEN.fetch_add(1, Ordering::AcqRel);
+                let curr = current();
+                let pid = curr.as_thread().proc_data.proc.pid();
+                exec_state(pid).wake_gen.fetch_add(1, Ordering::AcqRel);
                 DIRECT_WAIT.notify_all(true);
+                Ok(0)
+            }
+
+            K3_AI_IOC_STOP_EXECUTORS => {
+                let curr = current();
+                let pid = curr.as_thread().proc_data.proc.pid();
+                exec_state(pid).stopped.store(true, Ordering::Release);
+                DIRECT_WAIT.notify_all(true);
+                Ok(0)
+            }
+
+            K3_AI_IOC_START_EXECUTORS => {
+                let curr = current();
+                let pid = curr.as_thread().proc_data.proc.pid();
+                exec_state(pid).stopped.store(false, Ordering::Release);
                 Ok(0)
             }
 
