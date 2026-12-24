@@ -7,7 +7,7 @@ use ax_runtime::hal::{
     paging::{MappingFlags, PageSize},
 };
 use ax_sync::spin::SpinNoIrq;
-use ax_task::{AxCpuMask, current, spawn};
+use ax_task::{AxCpuMask, WaitQueue, current, spawn};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use k3_aiScheduler::{K3SchedulerOps, scheduler::run_graph};
 use k3_aiUabi::{AI_ABI_VERSION, AiGraphSubmitEntry, GraphSubmitKind};
@@ -105,6 +105,12 @@ static CHANNEL_MEMORY_TABLE: SpinNoIrq<Option<BTreeMap<u32, RegisteredChannelMem
 // scheduler 的 tensor/blob 映射按返回给调度器的 kernel_va 索引。
 static USER_KERNEL_MAPPING_TABLE: SpinNoIrq<Option<BTreeMap<usize, RegisteredUserKernelMapping>>> =
     SpinNoIrq::new(None);
+
+/// 调度 worker 空闲时阻塞等待新任务的队列。
+///
+/// 调度器在入队新节点后会 `notify_workers()` 唤醒；另外实现里带 1ms 超时兜底，
+/// 即使极端时序下通知丢失，worker 也会在 1ms 内醒来重新检查队列。
+static SCHEDULER_WAIT: WaitQueue = WaitQueue::new();
 
 pub struct K3AiRunner;
 
@@ -776,6 +782,18 @@ impl K3SchedulerOps for K3AiRunner {
             }
             f(arg);
         });
+    }
+
+    fn wait_for_work(&self, has_work: &dyn Fn() -> bool) {
+        if has_work() {
+            return;
+        }
+        // 带超时：通知丢失也不会让 worker 永久睡眠
+        let _ = SCHEDULER_WAIT.wait_timeout_until(core::time::Duration::from_millis(1), has_work);
+    }
+
+    fn notify_workers(&self) {
+        SCHEDULER_WAIT.notify_all(true);
     }
 
     unsafe fn copy_from_user(&self, user_va: u64, buf: &mut [u8]) -> Result<(), ()> {
