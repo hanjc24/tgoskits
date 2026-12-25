@@ -23,6 +23,7 @@ const DEFAULT_PRIORITY: u32 = 1;
 const DEFAULT_PLIC_SIZE: usize = 0x400_0000;
 
 static IRQ_HANDLER: StaticCell<RiscvPlicIrqHandler> = StaticCell::uninit();
+static HART_IDS: StaticCell<Vec<usize>> = StaticCell::uninit();
 
 module_driver!(
     name: "RISC-V PLIC",
@@ -170,7 +171,12 @@ pub fn secondary_init_intc(cpu_idx: usize) {
 }
 
 pub fn send_ipi_to_cpu(cpu_id: usize) {
-    let Some(hart_id) = someboot::smp::cpu_idx_to_id(cpu_id) else {
+    let hart_id = if HART_IDS.is_init() {
+        HART_IDS.get(cpu_id).copied()
+    } else {
+        someboot::smp::cpu_idx_to_id(cpu_id)
+    };
+    let Some(hart_id) = hart_id else {
         warn!("failed to resolve hart id for logical CPU {cpu_id}");
         return;
     };
@@ -216,6 +222,12 @@ fn probe_plic(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
         inner: plic.irq_handler(),
         context_by_cpu: contexts.clone(),
     };
+    // Resolve firmware CPU order once, not on every remote wakeup with IRQs off.
+    HART_IDS.init(
+        someboot::smp::cpu_meta_list()
+            .map(|meta| meta.cpu_id)
+            .collect(),
+    );
     IRQ_HANDLER.init(irq_handler);
     if let Some(handler) = get_irq_handler() {
         handler.reset_all_contexts();

@@ -272,6 +272,12 @@ pub fn set_current_affinity(cpumask: AxCpuMask) -> bool {
     } else {
         let curr = current().clone();
 
+        // Keep the affinity change and migration together. Preempting between
+        // them can allocate a migration stack with IRQs off, while another
+        // CPU is waiting for our stack guard TLB shootdown acknowledgement.
+        // Leave IRQs enabled while preparing the migration task.
+        #[cfg(feature = "smp")]
+        let _guard = ax_kernel_guard::NoPreempt::new();
         curr.set_cpumask(cpumask);
         // After setting the affinity, we need to check if current cpu matches
         // the affinity. If not, we need to migrate the task to the correct CPU.

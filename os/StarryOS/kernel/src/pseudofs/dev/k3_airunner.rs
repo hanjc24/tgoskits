@@ -10,7 +10,7 @@ use ax_runtime::hal::{
     paging::{MappingFlags, PageSize},
 };
 use ax_sync::spin::SpinNoIrq;
-use ax_task::{AxCpuMask, WaitQueue, current, spawn};
+use ax_task::{AxCpuMask, TaskInner, WaitQueue, current};
 use axfs_ng_vfs::{DeviceId, NodeFlags, VfsError, VfsResult};
 use k3_aiScheduler::{K3SchedulerOps, scheduler::run_graph};
 use k3_aiUabi::{
@@ -125,6 +125,11 @@ static SCHEDULER_WAIT: WaitQueue = WaitQueue::new();
 /// 等待 DirectInline 节点的用户执行线程（`TAKE_READY` 阻塞处）的等待队列。
 static DIRECT_WAIT: WaitQueue = WaitQueue::new();
 
+// Sample before probing either queue. Producers publish after enqueue and
+// before notify. WaitQueue predicates run with IRQs off: never lock a queue
+// there, as its owner may have been preempted on this very CPU.
+static DISPATCH_GEN: AtomicUsize = AtomicUsize::new(0);
+
 /// 回收线程（超时 / 进程退出）是否已经启动。
 static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -139,6 +144,14 @@ struct PidExecState {
 }
 
 impl PidExecState {
+    fn wait_for_dispatch(&self, generation: usize, epoch: u32, duration: core::time::Duration) {
+        DIRECT_WAIT.wait_timeout_until(duration, || {
+            DISPATCH_GEN.load(Ordering::Acquire) != generation
+                || self.stopped.load(Ordering::Acquire)
+                || self.wake_gen.load(Ordering::Acquire) != epoch
+        });
+    }
+
     fn new() -> Self {
         Self {
             stopped: AtomicBool::new(false),
@@ -160,6 +173,16 @@ fn exec_state(pid: u32) -> Arc<PidExecState> {
         .clone()
 }
 
+// The first submit runs in an ioctl. On RISC-V the default task context
+// captures that caller's satp, but these threads outlive the caller. Install
+// the kernel root before making the task runnable, not inside its entry.
+fn spawn_service(name: &str, entry: impl FnOnce() + Send + 'static) {
+    let mut task = TaskInner::new(entry, name.into(), ax_task::default_task_stack_size());
+    let root = ax_mm::kernel_aspace().lock().page_table_root();
+    task.ctx_mut().set_page_table_root(root);
+    ax_task::spawn_task(task);
+}
+
 /// 启动 DirectInline 图的周期回收线程（只启动一次）。
 ///
 /// 每 50ms 检查一次：图所属进程是否还在、DirectInline 节点是否超时未回报。
@@ -167,15 +190,29 @@ fn ensure_reaper_started() {
     if REAPER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    spawn(|| {
+    spawn_service("k3-reaper", || {
         loop {
             ax_task::sleep(core::time::Duration::from_millis(50));
             let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
-            k3_aiScheduler::scheduler::reap(now, &|pid| crate::task::get_process(pid).is_ok());
-            // 清理已退出进程的执行线程状态。
-            EXEC_STATES
+            let alive = |pid| crate::task::try_process_exists(pid).unwrap_or(true);
+            k3_aiScheduler::scheduler::reap(now, &alive);
+            // Don't nest process-table access under the IRQ-off registry lock.
+            let snapshot: Vec<_> = EXEC_STATES
                 .lock()
-                .retain(|pid, _| crate::task::get_process(*pid).is_ok());
+                .iter()
+                .map(|(&pid, state)| (pid, state.clone()))
+                .collect();
+            for (pid, old) in snapshot {
+                if !alive(pid) {
+                    let mut states = EXEC_STATES.lock();
+                    if states
+                        .get(&pid)
+                        .is_some_and(|state| Arc::ptr_eq(state, &old))
+                    {
+                        states.remove(&pid);
+                    }
+                }
+            }
         }
     });
 }
@@ -419,6 +456,7 @@ impl DeviceOps for K3AiRunner {
                 let mut counted = false;
 
                 let result: VfsResult<usize> = loop {
+                    let generation = DISPATCH_GEN.load(Ordering::Acquire);
                     if let Some((user_token, node_id)) =
                         k3_aiScheduler::scheduler::take_direct_ready(pid)
                     {
@@ -448,13 +486,10 @@ impl DeviceOps for K3AiRunner {
                     if wait_forever {
                         // 有界等待兜底：正常由 notify 立即唤醒；内核唤醒偶尔丢失/延迟时
                         // 最多 5ms 重新检查一次，避免永久睡死。
-                        let _ = DIRECT_WAIT.wait_timeout_until(
+                        state.wait_for_dispatch(
+                            generation,
+                            epoch,
                             core::time::Duration::from_millis(5),
-                            || {
-                                k3_aiScheduler::scheduler::has_direct_ready(pid)
-                                    || state.stopped.load(Ordering::Acquire)
-                                    || state.wake_gen.load(Ordering::Acquire) != epoch
-                            },
                         );
                     } else {
                         let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
@@ -462,11 +497,7 @@ impl DeviceOps for K3AiRunner {
                             break Err(VfsError::WouldBlock);
                         }
                         let remain = core::time::Duration::from_nanos(deadline - now);
-                        let _ = DIRECT_WAIT.wait_timeout_until(remain, || {
-                            k3_aiScheduler::scheduler::has_direct_ready(pid)
-                                || state.stopped.load(Ordering::Acquire)
-                                || state.wake_gen.load(Ordering::Acquire) != epoch
-                        });
+                        state.wait_for_dispatch(generation, epoch, remain);
                     }
                 };
 
@@ -505,6 +536,7 @@ impl DeviceOps for K3AiRunner {
 
                 if max_take > 0 {
                     loop {
+                        let generation = DISPATCH_GEN.load(Ordering::Acquire);
                         if !state.stopped.load(Ordering::Acquire) {
                             let ready = k3_aiScheduler::scheduler::direct_ready_count(pid);
                             if ready > 0 {
@@ -549,13 +581,10 @@ impl DeviceOps for K3AiRunner {
 
                         if wait_forever {
                             // 有界等待兜底（见 TAKE_READY 处说明）。
-                            let _ = DIRECT_WAIT.wait_timeout_until(
+                            state.wait_for_dispatch(
+                                generation,
+                                epoch,
                                 core::time::Duration::from_millis(5),
-                                || {
-                                    k3_aiScheduler::scheduler::has_direct_ready(pid)
-                                        || state.stopped.load(Ordering::Acquire)
-                                        || state.wake_gen.load(Ordering::Acquire) != epoch
-                                },
                             );
                         } else {
                             let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
@@ -563,11 +592,7 @@ impl DeviceOps for K3AiRunner {
                                 break;
                             }
                             let remain = core::time::Duration::from_nanos(deadline - now);
-                            let _ = DIRECT_WAIT.wait_timeout_until(remain, || {
-                                k3_aiScheduler::scheduler::has_direct_ready(pid)
-                                    || state.stopped.load(Ordering::Acquire)
-                                    || state.wake_gen.load(Ordering::Acquire) != epoch
-                            });
+                            state.wait_for_dispatch(generation, epoch, remain);
                         }
                     }
                 }
@@ -1073,7 +1098,7 @@ fn pick_worker_cpu(worker: usize) -> usize {
 impl K3SchedulerOps for K3AiRunner {
     fn spawn_thread(&self, f: fn(usize), arg: usize) {
         let target_cpu = pick_worker_cpu(arg);
-        spawn(move || {
+        spawn_service("k3-worker", move || {
             // 绑定到选出来的核，而不是写死核号；其他 AI 核留给别的 worker 或加进来的任务。
             let affinity_set = ax_task::set_current_affinity(AxCpuMask::one_shot(target_cpu));
             info!(
@@ -1097,14 +1122,18 @@ impl K3SchedulerOps for K3AiRunner {
     }
 
     fn wait_for_work(&self, has_work: &dyn Fn() -> bool) {
+        let generation = DISPATCH_GEN.load(Ordering::Acquire);
         if has_work() {
             return;
         }
         // 带超时：通知丢失也不会让 worker 永久睡眠
-        let _ = SCHEDULER_WAIT.wait_timeout_until(core::time::Duration::from_millis(1), has_work);
+        SCHEDULER_WAIT.wait_timeout_until(core::time::Duration::from_millis(1), || {
+            DISPATCH_GEN.load(Ordering::Acquire) != generation
+        });
     }
 
     fn notify_workers(&self) {
+        DISPATCH_GEN.fetch_add(1, Ordering::Release);
         SCHEDULER_WAIT.notify_all(true);
         DIRECT_WAIT.notify_all(true);
     }

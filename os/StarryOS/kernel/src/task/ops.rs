@@ -137,6 +137,20 @@ pub fn processes() -> Vec<Arc<ProcessData>> {
     PROCESS_TABLE.read().values().collect()
 }
 
+/// Non-blocking counterpart of `get_process` for periodic cleanup. A busy
+/// table means unknown, never evidence that the process has exited.
+#[cfg(feature = "k3_com260kit")]
+pub(crate) fn try_process_exists(pid: Pid) -> Option<bool> {
+    if pid == 0 {
+        return Some(true);
+    }
+    let live = PROCESS_TABLE.try_read()?.get(&pid);
+    if live.is_some() {
+        return Some(true);
+    }
+    Some(ZOMBIE_TABLE.try_read()?.contains_key(&pid))
+}
+
 /// Finds the process with the given PID.
 pub fn get_process_data(pid: Pid) -> AxResult<Arc<ProcessData>> {
     if pid == 0 {
