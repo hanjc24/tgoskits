@@ -354,6 +354,8 @@ fn do_execve(
         }
     }
     drop(fd_table);
+    #[cfg(feature = "k3_com260kit")]
+    crate::pseudofs::dev::retire_k3_process(tgid);
     for f in closing {
         crate::file::release_locks_on_close(f);
     }

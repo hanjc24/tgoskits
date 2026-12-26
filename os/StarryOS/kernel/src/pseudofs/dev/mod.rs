@@ -13,6 +13,8 @@ mod fb;
 mod irq_byte_ring;
 #[cfg(feature = "k3_com260kit")]
 mod k3_airunner;
+#[cfg(feature = "k3_com260kit")]
+pub(crate) use k3_airunner::retire_k3_process;
 mod kmsg;
 #[cfg(feature = "k230-kpu")]
 mod kpu;

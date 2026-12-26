@@ -4,7 +4,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
 };
 
-use ax_memory_addr::{MemoryAddr, PhysAddr, VirtAddr, VirtAddrRange, align_up_4k};
+use ax_memory_addr::{MemoryAddr, VirtAddr, VirtAddrRange};
 use ax_runtime::hal::{
     cpu::asm::user_copy,
     paging::{MappingFlags, PageSize},
@@ -61,60 +61,103 @@ pub struct K3AiChannelBuildParam {
     pub reserved1: u64,
 }
 
-// 记录某个进程已经注册好的 channel 共享区。
-// 现在先只保存 SharedPages 的强引用，保证用户态映射和后续 guard 路径都还能访问。
-pub struct RegisteredChannelMemory {
-    pub user_va: usize,
-    pub size_bytes: usize,
-    pub channel_count: u32,
-    pub shared_pages: Arc<SharedPages>,
-    pub kernel_va: usize,
-    pub kernel_map_size: usize,
+// One owner per alias. A partial map owns just its successfully mapped prefix.
+struct Alias {
+    base: VirtAddr,
+    len: usize,
+    pages: Arc<SharedPages>,
 }
 
-/// 释放共享内存页, 然后将内核alias清除,防止内存泄漏
-impl Drop for RegisteredChannelMemory {
+struct Mapping {
+    va: usize,
+    alias: Option<Alias>,
+}
+
+// Last references can disappear in a scheduler critical section. Only move
+// ownership here; unmapping, cross-CPU invalidation and page release may wait.
+static RETIRED: SpinNoIrq<Vec<Alias>> = SpinNoIrq::new(Vec::new());
+// Keep a failed unmap inspectable. Never retry a partially unmapped range
+// blindly: some of its addresses may already have been reused.
+static QUARANTINED: SpinNoIrq<Vec<Alias>> = SpinNoIrq::new(Vec::new());
+static LIVE_ALIASES: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for Mapping {
     fn drop(&mut self) {
-        if self.kernel_va != 0 && self.kernel_map_size != 0 {
-            let kspace = ax_mm::kernel_aspace();
-            let _ = kspace
-                .lock()
-                .unmap(VirtAddr::from_usize(self.kernel_va), self.kernel_map_size);
+        if let Some(alias) = self.alias.take() {
+            RETIRED.lock().push(alias);
         }
     }
 }
 
-/// 记录 scheduler 临时建立的用户页 -> kernel alias。
-#[allow(dead_code)]
-pub struct RegisteredUserKernelMapping {
-    pub pid: u32,
-    pub user_va: usize,
-    pub requested_len: usize,
-    pub shared_pages: Arc<SharedPages>,
-    pub kernel_va: usize,
-    pub kernel_base: usize,
-    pub kernel_map_size: usize,
-}
-
-impl Drop for RegisteredUserKernelMapping {
-    fn drop(&mut self) {
-        if self.kernel_base != 0 && self.kernel_map_size != 0 {
-            let kspace = ax_mm::kernel_aspace();
-            let _ = kspace
-                .lock()
-                .unmap(VirtAddr::from_usize(self.kernel_base), self.kernel_map_size);
+fn reclaim_aliases(outstanding: &mut Option<(Arc<AtomicUsize>, Vec<Alias>)>) {
+    // A delayed IPI must not block timeout processing on the reaper thread.
+    if let Some((pending, batch)) = outstanding {
+        if pending.load(Ordering::Acquire) != 0 {
+            return;
         }
+        let count = batch.len();
+        *outstanding = None;
+        LIVE_ALIASES.fetch_sub(count, Ordering::Relaxed);
     }
+    let mut batch = core::mem::take(&mut *RETIRED.lock());
+    if batch.is_empty() {
+        return;
+    }
+    for alias in batch.extract_if(.., |alias| {
+        let result = ax_mm::kernel_aspace().lock().unmap(alias.base, alias.len);
+        result.is_err()
+    }) {
+        warn!(
+            "k3: unmap failed at {:#x}; retaining backing store ({} pages)",
+            alias.base.as_usize(),
+            alias.pages.len()
+        );
+        QUARANTINED.lock().push(alias);
+    }
+    if batch.is_empty() {
+        return;
+    }
+    // Each callback owns its completion reference, even if delayed. Batch one
+    // full invalidation per CPU, with no registry or address-space lock held.
+    let pending = Arc::new(AtomicUsize::new(0));
+    {
+        let _guard = ax_kernel_guard::NoPreempt::new();
+        core::sync::atomic::fence(Ordering::SeqCst);
+        for cpu in 0..ax_hal::cpu_num() {
+            if !ax_ipi::wait_until_cpu_ready(cpu) {
+                continue;
+            }
+            pending.fetch_add(1, Ordering::Relaxed);
+            let done = pending.clone();
+            ax_ipi::run_on_cpu(cpu, move || {
+                ax_hal::asm::flush_tlb(None);
+                done.fetch_sub(1, Ordering::Release);
+            });
+        }
+        ax_hal::asm::flush_tlb(None);
+    }
+    *outstanding = Some((pending, batch));
 }
 
-// 当前先按 pid 维度记一份最小状态。
-// 只要这里还持有 Arc，底层共享物理页就不会被回收。
-static CHANNEL_MEMORY_TABLE: SpinNoIrq<Option<BTreeMap<u32, RegisteredChannelMemory>>> =
-    SpinNoIrq::new(None);
+struct Channel {
+    mapping: Mapping,
+    completion_gate: k3_aiScheduler::scheduler::CompletionGate,
+    size_bytes: usize,
+    channel_count: u32,
+}
 
-// scheduler 的 tensor/blob 映射按返回给调度器的 kernel_va 索引。
-static USER_KERNEL_MAPPING_TABLE: SpinNoIrq<Option<BTreeMap<usize, RegisteredUserKernelMapping>>> =
-    SpinNoIrq::new(None);
+static CHANNEL_MEMORY_TABLE: SpinNoIrq<BTreeMap<u32, Arc<Channel>>> =
+    SpinNoIrq::new(BTreeMap::new());
+
+// Last thread or successful exec, not individual fd close or executor exit.
+pub(crate) fn retire_k3_process(pid: u32) {
+    let channel = CHANNEL_MEMORY_TABLE.lock().remove(&pid);
+    let state = EXEC_STATES.lock().remove(&pid);
+    if channel.is_some() {
+        k3_aiScheduler::scheduler::retire_process(pid);
+    }
+    drop((channel, state));
+}
 
 /// 调度 worker 空闲时阻塞等待新任务的队列。
 ///
@@ -135,6 +178,8 @@ static REAPER_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// 每个进程的 DirectInline 执行线程状态。
 struct PidExecState {
+    #[cfg(feature = "hera-bench")]
+    policy: AtomicU32,
     /// `STOP_EXECUTORS` 置位后，取节点调用立即返回；`START_EXECUTORS` 清除。
     stopped: AtomicBool,
     /// 当前阻塞等待该进程节点的线程数（公平分享 / 自适应批量用）。
@@ -143,7 +188,46 @@ struct PidExecState {
     wake_gen: AtomicU32,
 }
 
+// This is a performance hint, never a permission to execute vector instructions
+// on behalf of the user. Unknown platforms and disabled VS keep P1.
+fn automatic_policy() -> u32 {
+    #[cfg(all(target_arch = "riscv64", feature = "vector"))]
+    {
+        static K3: spin::LazyLock<bool> = spin::LazyLock::new(|| {
+            ax_hal::platform_name().eq_ignore_ascii_case("SpacemiT K3 Com260 IFX")
+        });
+        if *K3 {
+            let status: usize;
+            // SAFETY: read-only supervisor status. Only read the unprivileged
+            // VLENB CSR when the vector context is enabled on this K3 hart.
+            unsafe { core::arch::asm!("csrr {}, sstatus", out(reg) status, options(nostack)) };
+            if status & (3 << 9) != 0 {
+                let bytes: usize;
+                unsafe { core::arch::asm!("csrr {}, 0xc22", out(reg) bytes, options(nostack)) };
+                if bytes == 32 {
+                    return 10;
+                }
+            }
+        }
+    }
+    3
+}
+
 impl PidExecState {
+    fn take(&self, pid: u32, max: usize, counted: bool) -> Vec<(u32, u32)> {
+        let consumers = self.waiters.load(Ordering::Acquire) + usize::from(!counted);
+        #[cfg(feature = "hera-bench")]
+        let policy = self.policy.load(Ordering::Acquire);
+        #[cfg(not(feature = "hera-bench"))]
+        let policy = 11;
+        let policy = if policy == 11 {
+            automatic_policy()
+        } else {
+            policy
+        };
+        k3_aiScheduler::scheduler::take_direct_policy(pid, max, consumers, policy)
+    }
+
     fn wait_for_dispatch(&self, generation: usize, epoch: u32, duration: core::time::Duration) {
         DIRECT_WAIT.wait_timeout_until(duration, || {
             DISPATCH_GEN.load(Ordering::Acquire) != generation
@@ -154,6 +238,8 @@ impl PidExecState {
 
     fn new() -> Self {
         Self {
+            #[cfg(feature = "hera-bench")]
+            policy: AtomicU32::new(11),
             stopped: AtomicBool::new(false),
             waiters: AtomicUsize::new(0),
             wake_gen: AtomicU32::new(0),
@@ -191,11 +277,13 @@ fn ensure_reaper_started() {
         return;
     }
     spawn_service("k3-reaper", || {
+        let mut outstanding = None;
         loop {
             ax_task::sleep(core::time::Duration::from_millis(50));
             let now = ax_runtime::hal::time::monotonic_time_nanos() as u64;
             let alive = |pid| crate::task::try_process_exists(pid).unwrap_or(true);
             k3_aiScheduler::scheduler::reap(now, &alive);
+            reclaim_aliases(&mut outstanding);
             // Don't nest process-table access under the IRQ-off registry lock.
             let snapshot: Vec<_> = EXEC_STATES
                 .lock()
@@ -264,6 +352,17 @@ impl DeviceOps for K3AiRunner {
 
     fn ioctl(&self, cmd: u32, arg: usize) -> VfsResult<usize> {
         match cmd {
+            // Private experiment switch. The runner drains the previous case
+            // before changing policy; no global state or production ABI change.
+            #[cfg(feature = "hera-bench")]
+            0x4B33_00B0 => {
+                let pid = current().as_thread().proc_data.proc.pid();
+                if arg > 11 || !CHANNEL_MEMORY_TABLE.lock().contains_key(&pid) {
+                    return Err(VfsError::InvalidInput);
+                }
+                exec_state(pid).policy.store(arg as u32, Ordering::Release);
+                Ok(0)
+            }
             K3_AI_IOC_BUILD_CHANNEL => {
                 info!("k3_airunner: BUILD_CHANNEL ioctl reached, arg={arg:#x}");
 
@@ -283,164 +382,34 @@ impl DeviceOps for K3AiRunner {
                     return Err(VfsError::InvalidInput);
                 }
 
-                // 当前实现只接受用户态通过 MAP_SHARED 建出来的共享区。
-                // 这样这段内存背后一定有 SharedPages，可以直接抓到 Arc 保活。
-                let range_start = VirtAddr::from(user_va).align_down_4k();
-                let range_end = VirtAddr::from(user_va + size_bytes).align_up_4k();
-                let range_len = range_end - range_start;
-
-                // 以当前线程所属进程作为 channel 所有者。
-                let curr = current();
-                let pid = curr.as_thread().proc_data.proc.pid();
-                let aspace_arc = curr.as_thread().proc_data.aspace();
-                let aspace = aspace_arc.lock();
-
-                // 用户给的是 user_va，先确认整段地址还落在同一个 VMA 中。
-                let area = aspace
-                    .find_area(VirtAddr::from(user_va))
-                    .ok_or(VfsError::BadAddress)?;
-                if area.start() > range_start || area.end() < range_end {
-                    return Err(VfsError::InvalidInput);
-                }
-
-                // 只接受 SharedBackend，这样能拿到 SharedPages 的 Arc 保活物理页。
-                let shared_pages = match area.backend() {
-                    Backend::Shared(shared) => shared.pages().clone(),
-                    _ => {
-                        info!(
-                            "k3_airunner: BUILD_CHANNEL rejected non-shared backend, pid={}, \
-                             va={:#x}, size={:#x}",
-                            pid, user_va, size_bytes
-                        );
-                        return Err(VfsError::InvalidInput);
-                    }
-                };
-                drop(aspace);
-
-                let shared_memory_size =
-                    core::mem::size_of::<SharedMemory<K3_AIRUNNER_CHANNEL_COUNT>>();
-                // 现在内核和用户态都约定 ovchannel 为 SharedMemory<2>。
+                let pid = current().as_thread().proc_data.proc.pid();
+                type Shm = SharedMemory<K3_AIRUNNER_CHANNEL_COUNT>;
                 if build_param.channel_count != K3_AIRUNNER_CHANNEL_COUNT as u32
-                    || size_bytes < shared_memory_size
+                    || size_bytes < core::mem::size_of::<Shm>()
+                    || !user_va.is_multiple_of(core::mem::align_of::<Shm>())
                 {
-                    info!(
-                        "k3_airunner: BUILD_CHANNEL rejected channel layout pid={}, channels={}, \
-                         size={:#x}",
-                        pid, build_param.channel_count, size_bytes
-                    );
                     return Err(VfsError::InvalidInput);
                 }
-
-                // range_len 已经页对齐，alias 需要映射同样数量的 4K 页。
-                let required_pages = range_len / PageSize::Size4K as usize;
-                if shared_pages.len() < required_pages {
-                    info!(
-                        "k3_airunner: BUILD_CHANNEL rejected short SharedPages pid={}, pages={}, \
-                         required={}",
-                        pid,
-                        shared_pages.len(),
-                        required_pages
-                    );
-                    return Err(VfsError::InvalidInput);
+                if CHANNEL_MEMORY_TABLE.lock().contains_key(&pid) {
+                    return Err(VfsError::AlreadyExists);
                 }
-
-                {
-                    // 目前还没有 DROP_CHANNEL，重复注册会泄漏 kernel alias，先直接拒绝。
-                    let table = CHANNEL_MEMORY_TABLE.lock();
-                    if table.as_ref().is_some_and(|table| table.contains_key(&pid)) {
-                        info!(
-                            "k3_airunner: BUILD_CHANNEL pid={} already registered channel memory",
-                            pid
-                        );
-                        return Err(VfsError::AlreadyExists);
-                    }
-                }
-
-                let (kernel_va, kernel_map_size) = {
-                    let kspace = ax_mm::kernel_aspace();
-                    let mut guard = kspace.lock();
-                    // 用户 VA 连续不代表内核能直接连续访问；这里重新找一段连续 kernel VA。
-                    let mut virt_start = guard
-                        .find_free_area(
-                            guard.base(),
-                            range_len,
-                            VirtAddrRange::new(guard.base(), guard.end()),
-                        )
-                        .ok_or(VfsError::NoMemory)?;
-                    let kernel_va = virt_start.as_usize();
-                    // 将不连续的 SharedPages 逐页拼到连续 kernel VA 上。
-                    for paddr in shared_pages.iter().take(required_pages) {
-                        if guard
-                            .map_linear(
-                                virt_start,
-                                PhysAddr::from_usize(paddr.as_usize()),
-                                PageSize::Size4K as usize,
-                                MappingFlags::READ | MappingFlags::WRITE,
-                            )
-                            .is_err()
-                        {
-                            // 中途失败要撤掉已经映射的 alias，避免 kernel VA 泄漏。
-                            let mapped_len = virt_start.as_usize() - kernel_va;
-                            if mapped_len != 0 {
-                                let _ = guard.unmap(VirtAddr::from_usize(kernel_va), mapped_len);
-                            }
-                            return Err(VfsError::InvalidInput);
-                        }
-                        virt_start += PageSize::Size4K as usize;
-                    }
-                    (kernel_va, range_len)
+                ensure_reaper_started();
+                let channel = Arc::new(Channel {
+                    mapping: map_shared(user_va, size_bytes)?,
+                    completion_gate: Default::default(),
+                    size_bytes,
+                    channel_count: build_param.channel_count,
+                });
+                // Concurrent builders may have raced while mapping pages.
+                let mut table = CHANNEL_MEMORY_TABLE.lock();
+                let alloc::collections::btree_map::Entry::Vacant(slot) = table.entry(pid) else {
+                    return Err(VfsError::AlreadyExists);
                 };
-
-                // kernel alias 建好后，必须同步到当前线程的进程地址空间，否则调度器无法直接访问。
-                if !sync_kernel_alias_to_current_aspace(pid, kernel_va, kernel_map_size) {
-                    let kspace = ax_mm::kernel_aspace();
-                    let _ = kspace
-                        .lock()
-                        .unmap(VirtAddr::from_usize(kernel_va), kernel_map_size);
-                    return Err(VfsError::BadAddress);
-                }
-
-                {
-                    let mut table = CHANNEL_MEMORY_TABLE.lock();
-                    let table = table.get_or_insert_with(BTreeMap::new);
-                    // 从这里开始，SUBMIT_GRAPH 只信任 kernel_va，不再依赖用户 VA。
-                    table.insert(
-                        pid,
-                        RegisteredChannelMemory {
-                            user_va,
-                            size_bytes,
-                            channel_count: build_param.channel_count,
-                            shared_pages,
-                            kernel_va,
-                            kernel_map_size,
-                        },
-                    );
-                    if let Some(registered) = table.get(&pid) {
-                        info!(
-                            "k3_airunner: BUILD_CHANNEL keepalive pid={}, user_va={:#x}, \
-                             size={:#x}, channels={}, kernel_va={:#x}, kernel_map_size={:#x}",
-                            pid,
-                            registered.user_va,
-                            registered.size_bytes,
-                            registered.channel_count,
-                            registered.kernel_va,
-                            registered.kernel_map_size
-                        );
-                        let _ = registered.shared_pages.len();
-                    }
-                }
-
+                slot.insert(channel);
+                drop(table);
                 // 回填 owner pid，用户态后面可以拿它做日志或调试匹配。
                 build_param.owner_pid = pid;
 
-                // 这里先不真正创建 ov-channel sender/receiver，也不唤醒 guard。
-                info!(
-                    "k3_airunner: BUILD_CHANNEL registered pid={}, va={:#x}, size={:#x}, pages={}",
-                    pid,
-                    user_va,
-                    range_len,
-                    align_up_4k(size_bytes) >> 12
-                );
                 Ok(0)
             }
             K3_AI_IOC_TAKE_READY => {
@@ -457,9 +426,7 @@ impl DeviceOps for K3AiRunner {
 
                 let result: VfsResult<usize> = loop {
                     let generation = DISPATCH_GEN.load(Ordering::Acquire);
-                    if let Some((user_token, node_id)) =
-                        k3_aiScheduler::scheduler::take_direct_ready(pid)
-                    {
+                    if let Some((user_token, node_id)) = state.take(pid, 1, counted).pop() {
                         param.user_token = user_token;
                         param.node_id = node_id;
                         break Ok(0);
@@ -538,25 +505,9 @@ impl DeviceOps for K3AiRunner {
                     loop {
                         let generation = DISPATCH_GEN.load(Ordering::Acquire);
                         if !state.stopped.load(Ordering::Acquire) {
-                            let ready = k3_aiScheduler::scheduler::direct_ready_count(pid);
-                            if ready > 0 {
-                                // 等待者越多，单个线程一次拿得越少，把就绪节点留给其他线程。
-                                let waiters = state.waiters.load(Ordering::Acquire);
-                                let denom = if counted { waiters } else { waiters + 1 };
-                                let share = if denom > 1 {
-                                    core::cmp::max(1, ready / denom)
-                                } else {
-                                    ready
-                                };
-                                let want = core::cmp::min(max_take, share);
-                                if want > 0 {
-                                    taken = k3_aiScheduler::scheduler::take_direct_ready_batch(
-                                        pid, want,
-                                    );
-                                    if !taken.is_empty() {
-                                        break;
-                                    }
-                                }
+                            taken = state.take(pid, max_take, counted);
+                            if !taken.is_empty() {
+                                break;
                             }
                         }
 
@@ -647,7 +598,7 @@ impl DeviceOps for K3AiRunner {
                 let curr = current();
                 let pid = curr.as_thread().proc_data.proc.pid();
                 exec_state(pid).wake_gen.fetch_add(1, Ordering::AcqRel);
-                DIRECT_WAIT.notify_all(true);
+                DIRECT_WAIT.notify_snapshot(true);
                 Ok(0)
             }
 
@@ -655,7 +606,7 @@ impl DeviceOps for K3AiRunner {
                 let curr = current();
                 let pid = curr.as_thread().proc_data.proc.pid();
                 exec_state(pid).stopped.store(true, Ordering::Release);
-                DIRECT_WAIT.notify_all(true);
+                DIRECT_WAIT.notify_snapshot(true);
                 Ok(0)
             }
 
@@ -672,37 +623,14 @@ impl DeviceOps for K3AiRunner {
 
                 let curr = current();
                 let pid = curr.as_thread().proc_data.proc.pid();
-                // 取出 BUILD_CHANNEL 建好的 kernel alias；clone Arc 保证本次 submit 期间页仍存活。
-                let (kernel_va, size_bytes, channel_count, _shared_pages) = {
-                    let table = CHANNEL_MEMORY_TABLE.lock();
-                    let registered = table
-                        .as_ref()
-                        .and_then(|table| table.get(&pid))
-                        .ok_or_else(|| {
-                            info!(
-                                "k3_airunner: SUBMIT_GRAPH no registered channel memory pid={}",
-                                pid
-                            );
-                            VfsError::InvalidInput
-                        })?;
-                    info!(
-                        "k3_airunner: SUBMIT_GRAPH registered channel pid={}, user_va={:#x}, \
-                         kernel_va={:#x}, size={:#x}, kernel_map_size={:#x}, channels={}, pages={}",
-                        pid,
-                        registered.user_va,
-                        registered.kernel_va,
-                        registered.size_bytes,
-                        registered.kernel_map_size,
-                        registered.channel_count,
-                        registered.shared_pages.len()
-                    );
-                    (
-                        registered.kernel_va,
-                        registered.size_bytes,
-                        registered.channel_count,
-                        registered.shared_pages.clone(),
-                    )
-                };
+                let channel = CHANNEL_MEMORY_TABLE
+                    .lock()
+                    .get(&pid)
+                    .cloned()
+                    .ok_or(VfsError::InvalidInput)?;
+                let kernel_va = channel.mapping.va;
+                let size_bytes = channel.size_bytes;
+                let channel_count = channel.channel_count;
 
                 // 防御性检查，后面支持更多 channel 时这里再扩展。
                 if channel_count != K3_AIRUNNER_CHANNEL_COUNT as u32
@@ -866,147 +794,37 @@ impl DeviceOps for K3AiRunner {
                         pid,
                         copy_result.is_ok()
                     );
-                    if let Err(()) = copy_result {
-                        info!("data copy fail!");
-                    }
-
-                    let parsed_graph =
-                        k3_aiUabi::AiGraphParser::parse(&blob_slice).expect("parse fail");
-                    use k3_aiScheduler::kd_kring::resolve_parsed_graph;
-                    let task_link = resolve_parsed_graph(pid, &parsed_graph).expect("parse fail");
-
-                    // 我们在这里必须将用户的tensor映射为内核虚拟地址
-
-                    use k3_aiUabi::AiTensorDesc;
-                    // 遍历 AiGraphNode
-                    for node in task_link.iter() {
+                    copy_result.map_err(|_| VfsError::BadAddress)?;
+                    let parsed_graph = k3_aiUabi::AiGraphParser::parse(&blob_slice)
+                        .map_err(|_| VfsError::InvalidInput)?;
+                    let mut task_link =
+                        k3_aiScheduler::kd_kring::resolve_parsed_graph(pid, &parsed_graph)
+                            .map_err(|_| VfsError::InvalidInput)?;
+                    // On any error the partially built vector retires all prior aliases.
+                    let mut mappings = Vec::new();
+                    for node in &mut task_link.ordered_nodes {
                         if node.desc.exec_path == AiExecPath::DIRECT_INLINE {
-                            info!(
-                                "  node_id={} is DIRECT_INLINE, 内核不做 tensor \
-                                 映射（用户态执行，用用户 VA）",
-                                node.node_id
-                            );
                             continue;
                         }
-                        info!("I received the node:");
-                        info!("  node_id: {}", node.node_id);
-                        info!("  op: {:?}", node.desc.op);
-                        info!("  target_hint: {:?}", node.desc.target_hint);
-                        info!(
-                            "  input_count: {}, output_count: {}",
-                            node.desc.input_count, node.desc.output_count
-                        );
-
-                        // 打印输入 tensors 信息
-                        for i in 0..node.desc.input_count as usize {
-                            let tensor = &node.desc.tensors[i];
-                            info!(
-                                "  input[{}]: dtype={:?}, ndim={}, shape={:?}",
-                                i,
-                                tensor.dtype,
-                                tensor.ndim,
-                                &tensor.shape[..tensor.ndim as usize]
-                            );
-                        }
-
-                        // 打印输出 tensors 信息
-                        for i in 0..node.desc.output_count as usize {
-                            let tensor = &node.desc.tensors[node.desc.input_count as usize + i];
-                            info!(
-                                "  output[{}]: dtype={:?}, ndim={}, shape={:?}",
-                                i,
-                                tensor.dtype,
-                                tensor.ndim,
-                                &tensor.shape[..tensor.ndim as usize]
-                            );
-                        }
-
-                        // 映射输入 tensors 到内核地址
-                        for i in 0..node.desc.input_count as usize {
-                            let tensor: &mut AiTensorDesc;
-                            unsafe {
-                                // SAFETY: node.desc.tensors[i] is parsed from the copied blob,
-                                // so reborrowing it as a mutable tensor descriptor does not
-                                // alias user memory.
-                                let addr = (&node.desc.tensors[i]) as *const _ as usize + 1;
-                                let trans_tensor = &mut *((addr - 1) as *mut AiTensorDesc);
-                                tensor = trans_tensor;
-                            }
-
-                            // guard
+                        let count =
+                            node.desc.input_count as usize + node.desc.output_count as usize;
+                        let tensors = node
+                            .desc
+                            .tensors
+                            .get_mut(..count)
+                            .ok_or(VfsError::InvalidInput)?;
+                        for tensor in tensors {
                             if tensor.kernel_va != 0 {
-                                // 非法参数,阻止
-                                info!("kernel_va should writen by kernel!");
+                                return Err(VfsError::InvalidInput);
                             }
-
-                            if tensor.user_va != 0 && tensor.size_bytes != 0 {
-                                match unsafe {
-                                    K3AiRunner.map_user_to_kernel(
-                                        tensor.user_va,
-                                        tensor.size_bytes as usize,
-                                    )
-                                } {
-                                    Ok(kernel_va) => {
-                                        // 回填kernel_va
-                                        tensor.kernel_va = kernel_va;
-
-                                        info!(
-                                            "  input[{}] mapped: user_va={:#x}, size={:#x} -> \
-                                             kernel_va={:#x}",
-                                            i, tensor.user_va, tensor.size_bytes, kernel_va
-                                        );
-                                    }
-                                    Err(_) => {
-                                        info!(
-                                            "  input[{}] map failed: user_va={:#x}, size={:#x}",
-                                            i, tensor.user_va, tensor.size_bytes
-                                        );
-                                    }
-                                }
-                            }
+                            let va = usize::try_from(tensor.user_va)
+                                .map_err(|_| VfsError::InvalidInput)?;
+                            let len = usize::try_from(tensor.size_bytes)
+                                .map_err(|_| VfsError::InvalidInput)?;
+                            let mapping = map_shared(va, len)?;
+                            tensor.kernel_va = mapping.va as u64;
+                            mappings.push(mapping);
                         }
-
-                        // 映射输出 tensors 到内核地址
-                        for i in 0..node.desc.output_count as usize {
-                            let tensor: &mut AiTensorDesc;
-                            unsafe {
-                                // SAFETY: node.desc.tensors[i] is parsed from the copied blob,
-                                // so reborrowing it as a mutable tensor descriptor does not
-                                // alias user memory.
-                                let addr = (&node.desc.tensors[node.desc.input_count as usize + i])
-                                    as *const _ as usize
-                                    + 1;
-                                let trans_tensor = &mut *((addr - 1) as *mut AiTensorDesc);
-                                tensor = trans_tensor;
-                            }
-                            if tensor.user_va != 0 && tensor.size_bytes != 0 {
-                                match unsafe {
-                                    K3AiRunner.map_user_to_kernel(
-                                        tensor.user_va,
-                                        tensor.size_bytes as usize,
-                                    )
-                                } {
-                                    Ok(kernel_va) => {
-                                        // 回填kernel_va
-                                        tensor.kernel_va = kernel_va;
-
-                                        info!(
-                                            "  output[{}] mapped: user_va={:#x}, size={:#x} -> \
-                                             kernel_va={:#x}",
-                                            i, tensor.user_va, tensor.size_bytes, kernel_va
-                                        );
-                                    }
-                                    Err(_) => {
-                                        info!(
-                                            "  output[{}] map failed: user_va={:#x}, size={:#x}",
-                                            i, tensor.user_va, tensor.size_bytes
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        info!("  attr_size: {} bytes", node.desc.attr_size);
                     }
 
                     // Only enqueue from normal task context. Enqueuing through an
@@ -1021,7 +839,9 @@ impl DeviceOps for K3AiRunner {
                         graph_entry.user_token,
                         Box::new(K3AiRunner),
                         complete_sender,
+                        channel.completion_gate.clone(),
                         task_link,
+                        Box::new((channel.clone(), mappings)),
                     )
                     .is_err()
                     {
@@ -1133,9 +953,17 @@ impl K3SchedulerOps for K3AiRunner {
     }
 
     fn notify_workers(&self) {
+        self.notify_ready(true, true);
+    }
+
+    fn notify_ready(&self, kernel: bool, direct: bool) {
         DISPATCH_GEN.fetch_add(1, Ordering::Release);
-        SCHEDULER_WAIT.notify_all(true);
-        DIRECT_WAIT.notify_all(true);
+        if kernel {
+            SCHEDULER_WAIT.notify_snapshot(true);
+        }
+        if direct {
+            DIRECT_WAIT.notify_snapshot(true);
+        }
     }
 
     fn now_ns(&self) -> u64 {
@@ -1175,158 +1003,80 @@ impl K3SchedulerOps for K3AiRunner {
         });
         if failed_at == 0 { Ok(()) } else { Err(()) }
     }
+}
 
-    // 将用户态连续 VA 映射到内核连续 VA，返回内核 VA。
-    unsafe fn map_user_to_kernel(&self, user_va: u64, len: usize) -> Result<u64, ()> {
-        if user_va == 0 || len == 0 {
-            return Err(());
+fn map_shared(user_va: usize, len: usize) -> VfsResult<Mapping> {
+    const PAGE: usize = PageSize::Size4K as usize;
+    if user_va == 0 || len == 0 {
+        return Err(VfsError::InvalidInput);
+    }
+    let start = VirtAddr::from(user_va).align_down_4k();
+    let end = user_va
+        .checked_add(len)
+        .and_then(|n| n.checked_add(PAGE - 1))
+        .map(|n| VirtAddr::from(n).align_down_4k())
+        .ok_or(VfsError::InvalidInput)?;
+    let size = end - start;
+    let curr = current();
+    let pid = curr.as_thread().proc_data.proc.pid();
+    let space = curr.as_thread().proc_data.aspace();
+    let (pages, first) = {
+        let guard = space.lock();
+        let area = guard.find_area(start).ok_or(VfsError::BadAddress)?;
+        if area.end() < end {
+            return Err(VfsError::BadAddress);
         }
-
-        let user_va = usize::try_from(user_va).map_err(|_| ())?;
-        let user_end = user_va.checked_add(len).ok_or(())?;
-        let range_start = VirtAddr::from(user_va).align_down_4k();
-        let range_end = VirtAddr::from(user_end).align_up_4k();
-        let range_len = range_end - range_start;
-        let range_offset = user_va - range_start.as_usize();
-        if range_len == 0 {
-            return Err(());
-        }
-
-        let curr = current();
-        let pid = curr.as_thread().proc_data.proc.pid();
-        let aspace_arc = curr.as_thread().proc_data.aspace();
-        let aspace = aspace_arc.lock();
-
-        // 当前 tensor allocator 走 MAP_SHARED mmap，这里只接受 SharedBackend。
-        let area = aspace.find_area(VirtAddr::from(user_va)).ok_or(())?;
-        if area.start() > range_start || area.end() < range_end {
-            return Err(());
-        }
-
-        let page_offset = (range_start - area.start()) / PageSize::Size4K as usize;
-        let shared_pages = match area.backend() {
-            Backend::Shared(shared) => shared.pages().clone(),
-            _ => {
-                info!(
-                    "k3_airunner: map_user_to_kernel rejected non-shared user memory pid={}, \
-                     user_va={:#x}, len={:#x}",
-                    pid, user_va, len
-                );
-                return Err(());
-            }
+        let Backend::Shared(shared) = area.backend() else {
+            return Err(VfsError::InvalidInput);
         };
-        drop(aspace);
-
-        let required_pages = range_len / PageSize::Size4K as usize;
-        let required_end = page_offset.checked_add(required_pages).ok_or(())?;
-        if shared_pages.len() < required_end {
-            info!(
-                "k3_airunner: map_user_to_kernel rejected short SharedPages pid={}, pages={}, \
-                 offset={}, required={}",
-                pid,
-                shared_pages.len(),
-                page_offset,
-                required_pages
-            );
-            return Err(());
+        if shared.pages().size != PageSize::Size4K {
+            return Err(VfsError::InvalidInput);
         }
-
-        let (kernel_base, kernel_va, kernel_map_size) = {
-            let kspace = ax_mm::kernel_aspace();
-            let mut guard = kspace.lock();
-            // 用户 VA 连续只说明用户视角连续；kernel alias 仍然逐页重建。
-            let mut virt_start = guard
-                .find_free_area(
-                    guard.base(),
-                    range_len,
-                    VirtAddrRange::new(guard.base(), guard.end()),
-                )
-                .ok_or(())?;
-            let kernel_base = virt_start.as_usize();
-            for paddr in shared_pages.iter().skip(page_offset).take(required_pages) {
-                if guard
-                    .map_linear(
-                        virt_start,
-                        PhysAddr::from_usize(paddr.as_usize()),
-                        PageSize::Size4K as usize,
-                        MappingFlags::READ | MappingFlags::WRITE,
-                    )
-                    .is_err()
-                {
-                    let mapped_len = virt_start.as_usize() - kernel_base;
-                    if mapped_len != 0 {
-                        let _ = guard.unmap(VirtAddr::from_usize(kernel_base), mapped_len);
-                    }
-                    return Err(());
+        (
+            shared.pages().clone(),
+            shared.backing_index(start).ok_or(VfsError::InvalidInput)?,
+        )
+    };
+    let last = first
+        .checked_add(size / PAGE)
+        .ok_or(VfsError::InvalidInput)?;
+    let frames = pages.get(first..last).ok_or(VfsError::BadAddress)?;
+    let mut guard = ax_mm::kernel_aspace().lock();
+    let base = guard
+        .find_free_area(
+            guard.base(),
+            size,
+            VirtAddrRange::new(guard.base(), guard.end()),
+        )
+        .ok_or(VfsError::NoMemory)?;
+    let mut mapping = Mapping {
+        va: base.as_usize() + (user_va - start.as_usize()),
+        alias: None,
+    };
+    for (index, &frame) in frames.iter().enumerate() {
+        guard
+            .map_linear(
+                base + index * PAGE,
+                frame,
+                PAGE,
+                MappingFlags::READ | MappingFlags::WRITE,
+            )
+            .map_err(|_| VfsError::NoMemory)?;
+        mapping
+            .alias
+            .get_or_insert_with(|| {
+                LIVE_ALIASES.fetch_add(1, Ordering::Relaxed);
+                Alias {
+                    base,
+                    len: 0,
+                    pages: pages.clone(),
                 }
-                virt_start += PageSize::Size4K as usize;
-            }
-            (kernel_base, kernel_base + range_offset, range_len)
-        };
-        if !sync_kernel_alias_to_current_aspace(pid, kernel_base, kernel_map_size) {
-            let kspace = ax_mm::kernel_aspace();
-            let _ = kspace
-                .lock()
-                .unmap(VirtAddr::from_usize(kernel_base), kernel_map_size);
-            return Err(());
-        }
-
-        {
-            let mut table = USER_KERNEL_MAPPING_TABLE.lock();
-            let table = table.get_or_insert_with(BTreeMap::new);
-            if table.contains_key(&kernel_va) {
-                let kspace = ax_mm::kernel_aspace();
-                let _ = kspace
-                    .lock()
-                    .unmap(VirtAddr::from_usize(kernel_base), kernel_map_size);
-                return Err(());
-            }
-            table.insert(
-                kernel_va,
-                RegisteredUserKernelMapping {
-                    pid,
-                    user_va,
-                    requested_len: len,
-                    shared_pages,
-                    kernel_va,
-                    kernel_base,
-                    kernel_map_size,
-                },
-            );
-        }
-
-        info!(
-            "k3_airunner: map_user_to_kernel pid={}, user_va={:#x}, len={:#x}, kernel_va={:#x}, \
-             map_size={:#x}",
-            pid, user_va, len, kernel_va, kernel_map_size
-        );
-        Ok(kernel_va as u64)
+            })
+            .len += PAGE;
     }
-
-    unsafe fn unmap_user(&self, kernel_va: u64, len: usize) -> Result<(), ()> {
-        if kernel_va == 0 || len == 0 {
-            return Err(());
-        }
-
-        let kernel_va = usize::try_from(kernel_va).map_err(|_| ())?;
-        let mut table = USER_KERNEL_MAPPING_TABLE.lock();
-        let table = table.as_mut().ok_or(())?;
-        let registered = table.get(&kernel_va).ok_or(())?;
-        if registered.requested_len != len {
-            info!(
-                "k3_airunner: unmap_user length mismatch kernel_va={:#x}, expected={:#x}, \
-                 got={:#x}",
-                kernel_va, registered.requested_len, len
-            );
-            return Err(());
-        }
-
-        // remove 后 RegisteredUserKernelMapping::drop 会撤销 kernel alias。
-        let _mapping = table.remove(&kernel_va).ok_or(())?;
-        info!(
-            "k3_airunner: unmap_user kernel_va={:#x}, len={:#x}",
-            kernel_va, len
-        );
-        Ok(())
+    drop(guard);
+    if !sync_kernel_alias_to_current_aspace(pid, base.as_usize(), size) {
+        return Err(VfsError::BadAddress);
     }
+    Ok(mapping)
 }

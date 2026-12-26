@@ -92,6 +92,16 @@ impl SharedBackend {
         &self.pages
     }
 
+    /// Index into the original backing store, including any VMA split or trim.
+    #[cfg(feature = "k3_com260kit")]
+    pub(crate) fn backing_index(&self, start: VirtAddr) -> Option<usize> {
+        if start < self.start || !start.is_aligned(self.pages.size) {
+            return None;
+        }
+        self.page_offset
+            .checked_add(divide_page(start - self.start, self.pages.size))
+    }
+
     /// Returns a clone with a different start address.
     pub fn with_start(&self, new_start: VirtAddr) -> Self {
         Self {

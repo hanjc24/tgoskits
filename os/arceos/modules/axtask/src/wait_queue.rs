@@ -236,6 +236,22 @@ impl WaitQueue {
         false
     }
 
+    /// Notify only the waiters present at entry. For task-context, predicate-based
+    /// waits: a waiter may time out concurrently and must tolerate a spurious wake.
+    /// Unlike `notify_all`, a fast remote task cannot rejoin this same broadcast.
+    pub fn notify_snapshot(&self, resched: bool) {
+        let snapshot = {
+            let mut queue = self.queue.lock();
+            for task in queue.iter() {
+                task.set_in_wait_queue(false);
+            }
+            core::mem::take(&mut *queue)
+        };
+        for task in snapshot {
+            unblock_one_task(task, resched);
+        }
+    }
+
     /// Wakes all tasks in the wait queue.
     ///
     /// If `resched` is true, the current task will yield.
