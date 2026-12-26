@@ -190,7 +190,10 @@ struct PidExecState {
 
 // This is a performance hint, never a permission to execute vector instructions
 // on behalf of the user. Unknown platforms and disabled VS keep P1.
-fn automatic_policy() -> u32 {
+fn automatic_policy(selector: u32) -> u32 {
+    if !matches!(selector, 11 | 12) {
+        return selector;
+    }
     #[cfg(all(target_arch = "riscv64", feature = "vector"))]
     {
         static K3: spin::LazyLock<bool> = spin::LazyLock::new(|| {
@@ -204,9 +207,14 @@ fn automatic_policy() -> u32 {
             if status & (3 << 9) != 0 {
                 let bytes: usize;
                 unsafe { core::arch::asm!("csrr {}, 0xc22", out(reg) bytes, options(nostack)) };
-                if bytes == 32 {
-                    return 10;
-                }
+                // S11 keeps the original X100 fast path; S12 selects the
+                // per-core frontier policy. 13 is internal, not an ioctl ID.
+                return match (selector, bytes) {
+                    (11, 32) => 10,
+                    (12, 32) => 12,
+                    (12, 128) => 13,
+                    _ => 3,
+                };
             }
         }
     }
@@ -220,11 +228,7 @@ impl PidExecState {
         let policy = self.policy.load(Ordering::Acquire);
         #[cfg(not(feature = "hera-bench"))]
         let policy = 11;
-        let policy = if policy == 11 {
-            automatic_policy()
-        } else {
-            policy
-        };
+        let policy = automatic_policy(policy);
         k3_aiScheduler::scheduler::take_direct_policy(pid, max, consumers, policy)
     }
 
@@ -357,7 +361,7 @@ impl DeviceOps for K3AiRunner {
             #[cfg(feature = "hera-bench")]
             0x4B33_00B0 => {
                 let pid = current().as_thread().proc_data.proc.pid();
-                if arg > 11 || !CHANNEL_MEMORY_TABLE.lock().contains_key(&pid) {
+                if arg > 12 || !CHANNEL_MEMORY_TABLE.lock().contains_key(&pid) {
                     return Err(VfsError::InvalidInput);
                 }
                 exec_state(pid).policy.store(arg as u32, Ordering::Release);
